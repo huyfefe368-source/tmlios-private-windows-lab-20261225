@@ -1,0 +1,200 @@
+# Public source-only workflow; owner-authorized private inputs are transient.
+# Never commit game binaries, publish generated source, or use this on PRs.
+name: Windows source-generation diagnostics (private transient input)
+"on":
+  workflow_dispatch:
+    inputs:
+      approved:
+        description: Owner approved lawful exact private inputs and transient hosted processing
+        type: boolean
+        required: true
+        default: false
+permissions: {}
+concurrency:
+  group: single-windows-owned-reference
+  cancel-in-progress: false
+jobs:
+  source-generation:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository_id == '1511397857' && github.actor == 'huyfefe368-source' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && inputs.approved }}
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+      TML_PIN: 34c42cdbe34c8f7c4eff72d318710768acd31928
+    steps:
+      - name: Install pinned official .NET SDK
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: '8.0.203'
+          cache: false
+
+      - name: Prepare pinned public source only; no game inputs yet
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Checked([string]$exe, [string[]]$arguments) {
+            & $exe @arguments
+            if ($LASTEXITCODE -ne 0) { throw "Public preparation failed." }
+          }
+          $p = Join-Path $env:RUNNER_TEMP "tmli-owned-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (Test-Path -LiteralPath $p) { throw "Fresh job directory required." }
+          New-Item -ItemType Directory -Path $p | Out-Null
+          $src = Join-Path $p upstream
+          # No ExampleMod music and no encrypted proprietary executable cache.
+          Checked git @('clone','--filter=blob:none','--no-checkout','--depth=1','--branch','v2026.10.3.1','https://github.com/tModLoader/tModLoader.git',$src)
+          Push-Location $src
+          try {
+            if ((git config --get remote.origin.promisor).Trim() -ne 'true' -or (git config --get remote.origin.partialclonefilter).Trim() -ne 'blob:none') { throw "Partial clone required." }
+            Checked git @('sparse-checkout','set','--no-cone','/*','!/ExampleMod/','!/ExampleLibraryMod/','!/setup/SecretAssets/','!*.ogg','!*.mp3','!*.wav','!*.flac','!*.m4a','!*.aac','!*.opus','!*.mid','!*.midi','!*.xwb','!*.xsb','!*.xgs','!*.xnb','!*.enc')
+            Checked git @('checkout','--detach',$env:TML_PIN)
+            if ((git rev-parse HEAD).Trim() -ne $env:TML_PIN) { throw "Wrong upstream commit." }
+            if ((Test-Path ExampleMod) -or (Test-Path setup/SecretAssets)) { throw "Excluded source paths present." }
+            $excludedMedia = @(git ls-files -t | Where-Object { $_ -notmatch '^S ' -and $_ -match '\.(ogg|mp3|wav|flac|m4a|aac|opus|mid|midi|xwb|xsb|xgs|xnb|enc)$' })
+            if ($excludedMedia.Count -ne 0) { throw "Excluded media path present." }
+            # Only setup's required code submodules. No full FNA/native tree
+            # needed for this first source-generation witness.
+            Checked git @('submodule','update','--init','--depth=1','--filter=blob:none','setup/PatchReviewer')
+            Checked git @('-C','setup/PatchReviewer','submodule','update','--init','--depth=1','--filter=blob:none','DiffPatch')
+            if ((git -C setup/PatchReviewer rev-parse HEAD).Trim() -ne '3d157d584480dbc55a867ca2086bf4be6a8283e4') { throw "Wrong PatchReviewer gitlink." }
+            if ((git -C setup/PatchReviewer/DiffPatch rev-parse HEAD).Trim() -ne '7c216d3544f02b648e0eb62a2c8cc9425199e78b') { throw "Wrong DiffPatch gitlink." }
+            if (Test-Path global.json) { throw "Review existing global.json first." }
+            '{"sdk":{"version":"8.0.203","rollForward":"disable"}}' | Set-Content -LiteralPath global.json -Encoding utf8
+            if ((dotnet --version).Trim() -ne '8.0.203') { throw "Wrong SDK." }
+            $setup = 'setup/CLI/Setup.CLI.csproj'
+            Checked dotnet @('restore',$setup,'--source','https://api.nuget.org/v3/index.json','--source','https://pkgs.dev.azure.com/MonoMod/MonoMod/_packaging/DevBuilds/nuget/v3/index.json')
+            Checked dotnet @('build',$setup,'-c','Release','--no-restore')
+            if (!(Test-Path 'setup/CLI/bin/Release/net8.0/setup-cli.dll')) { throw "Setup CLI missing." }
+          } finally { Pop-Location }
+
+      - name: Stage two short-lived owner-approved inputs privately
+        shell: pwsh
+        env:
+          CLIENT_INPUT_URL: ${{ secrets.CLIENT_INPUT_URL }}
+          SERVER_INPUT_URL: ${{ secrets.SERVER_INPUT_URL }}
+          EXPECTED_CLIENT: ${{ secrets.OWNED_CLIENT_SHA256 }}
+          EXPECTED_SERVER: ${{ secrets.OWNED_SERVER_SHA256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $p = Join-Path $env:RUNNER_TEMP "tmli-owned-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $owned = Join-Path $p owned
+          New-Item -ItemType Directory -Path $owned | Out-Null
+          $handler = [System.Net.Http.HttpClientHandler]::new()
+          $handler.AllowAutoRedirect = $false
+          $client = [System.Net.Http.HttpClient]::new($handler)
+          $client.Timeout = [TimeSpan]::FromMinutes(3)
+          try {
+            $items = @(
+              @{name='Terraria.exe'; uri=$env:CLIENT_INPUT_URL; size=20422144; sha=$env:EXPECTED_CLIENT},
+              @{name='TerrariaServer.exe'; uri=$env:SERVER_INPUT_URL; size=19958784; sha=$env:EXPECTED_SERVER}
+            )
+            foreach ($item in $items) {
+              if ($item.sha -notmatch '^[a-fA-F0-9]{64}$' -or [string]::IsNullOrWhiteSpace($item.uri)) { throw 'Missing scoped input.' }
+              $url = [Uri]::new($item.uri)
+              if ($url.Scheme -ne 'https' -or $url.Host -ne '125-253-114-239.sslip.io' -or $url.UserInfo -ne '' -or !$url.IsDefaultPort) { throw 'Unexpected private source.' }
+              $response = $client.GetAsync($url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+              try {
+                if (!$response.IsSuccessStatusCode) { throw 'Private transfer denied or expired.' }
+                if ($null -ne $response.Content.Headers.ContentLength -and $response.Content.Headers.ContentLength -ne $item.size) { throw 'Unexpected private transfer size.' }
+                $inputStream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                $dest = Join-Path $owned $item.name
+                $outStream = [IO.File]::Open($dest,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+                try {
+                  $buffer = [byte[]]::new(65536); [long]$total = 0
+                  while (($n = $inputStream.Read($buffer,0,$buffer.Length)) -gt 0) {
+                    $total += $n
+                    if ($total -gt $item.size) { throw 'Input exceeded size limit.' }
+                    $outStream.Write($buffer,0,$n)
+                  }
+                } finally { $outStream.Dispose(); $inputStream.Dispose() }
+                if ($total -ne $item.size -or (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ine $item.sha) { throw 'Input integrity check failed.' }
+                if ([Reflection.AssemblyName]::GetAssemblyName($dest).Version -ne [Version]'1.4.4.9') { throw 'Original manifest mismatch.' }
+              } finally { $response.Dispose() }
+            }
+            if ((Get-ChildItem -LiteralPath $owned -Force | Measure-Object).Count -ne 2) { throw 'Unexpected input manifest.' }
+            Write-Host 'Private transient input integrity and exact CLR versions PASS; no ownership claim.'
+          } catch {
+            # Do not print exceptions or transformed bearer URLs to public logs.
+            Write-Host 'Private input transfer or validation FAILED (details suppressed).'
+            exit 1
+          } finally {
+            $client.Dispose(); $handler.Dispose()
+            Remove-Item Env:CLIENT_INPUT_URL,Env:SERVER_INPUT_URL,Env:EXPECTED_CLIENT,Env:EXPECTED_SERVER -ErrorAction SilentlyContinue
+          }
+
+      - name: Official local-input decompile and strict regeneration
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $p = Join-Path $env:RUNNER_TEMP "tmli-owned-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $src = Join-Path $p upstream
+          $owned = Join-Path $p owned
+          $out = Join-Path $p private-output
+          $logs = Join-Path $p private-logs
+          New-Item -ItemType Directory -Path $out,$logs | Out-Null
+          Push-Location $src
+          $rule = "tmli-owned-decompile-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $ruleCreated = $false
+          try {
+            $dotnet = (Get-Command dotnet -CommandType Application).Source
+            if ((& $dotnet --version).Trim() -ne '8.0.203') { throw "SDK verification failed." }
+            if ((git rev-parse HEAD).Trim() -ne $env:TML_PIN) { throw "Input source pin mismatch." }
+            $cli = Join-Path $src 'setup/CLI/bin/Release/net8.0/setup-cli.dll'
+            if (!(Test-Path -LiteralPath $cli -PathType Leaf)) { throw "Setup CLI not prepared." }
+            foreach ($name in @('Terraria','TerrariaServer')) {
+              $file = Join-Path $owned "$name.exe"
+              if ([Reflection.AssemblyName]::GetAssemblyName($file).Version -ne [Version]'1.4.4.9') { throw "Unsupported original." }
+              if (Test-Path -LiteralPath (Join-Path $owned "${name}_v1.4.4.9_win.exe")) { throw "Manual cache is not accepted." }
+            }
+            if ((Get-ChildItem -LiteralPath $owned -Force | Measure-Object).Count -ne 2 -or (Test-Path setup/SecretAssets)) { throw "Original input boundary invalid." }
+            foreach ($n in @('Microsoft.Xna.Framework.dll','Microsoft.Xna.Framework.Game.dll','Microsoft.Xna.Framework.Graphics.dll','Microsoft.Xna.Framework.Xact.dll')) {
+              if (!(Test-Path -LiteralPath (Join-Path 'setup/xna_redist' $n))) { throw "Missing official local reference." }
+            }
+            # Same official tracked reference used by upstream Windows CI.
+            Copy-Item -LiteralPath 'patches/Terraria/Terraria/Libraries/Common/SteelSeriesEngineWrapper.dll' -Destination $owned
+
+            # This is a protective egress restriction on this disposable
+            # Windows runner, not a platform/ownership bypass. Fail closed if
+            # an active block on the verified actual dotnet executable is unavailable.
+            if (@(Get-NetFirewallProfile | Where-Object Enabled -ne 'True').Count -ne 0) { throw "Enabled firewall profiles required." }
+            New-NetFirewallRule -Name $rule -DisplayName $rule -Direction Outbound -Action Block -Program $dotnet -Profile Any -Enabled True | Out-Null
+            $ruleCreated = $true
+            $active = Get-NetFirewallRule -PolicyStore ActiveStore -Name $rule
+            if ($active.Enabled -ne 'True' -or $active.Direction -ne 'Outbound' -or $active.Action -ne 'Block' -or (Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $active).Program -ine $dotnet) { throw "Active egress block not verified." }
+            & $dotnet $cli decompile --terraria-steam-dir $owned --tml-dev-steam-dir $out --plain-progress --strict --no-prompts *> (Join-Path $logs decompile.log)
+            if ($LASTEXITCODE -ne 0) { throw "Official decompile failed. No fallback or private log uploaded." }
+            foreach ($name in @('Terraria','TerrariaServer')) {
+              $original = Join-Path $owned "$name.exe"
+              $backup = Join-Path $owned "${name}_v1.4.4.9_win.exe"
+              if (!(Test-Path -LiteralPath $backup -PathType Leaf) -or ((Get-FileHash -LiteralPath $backup).Hash -ne (Get-FileHash -LiteralPath $original).Hash)) { throw "Official local backup mismatch." }
+            }
+            & $dotnet $cli regen-source --plain-progress --strict --patch-mode EXACT --no-prompts *> (Join-Path $logs regen.log)
+            if ($LASTEXITCODE -ne 0) { throw "Official exact regeneration failed. No private log uploaded." }
+            $counts = @{}
+            foreach ($stage in @('decompiled','Terraria','TerrariaNetCore','tModLoader')) {
+              $folder = Join-Path 'src' $stage
+              if (!(Test-Path -LiteralPath $folder -PathType Container)) { throw "Missing generated stage." }
+              $count = (Get-ChildItem -LiteralPath $folder -File -Filter '*.cs' -Recurse | Measure-Object).Count
+              if ($count -lt 100) { throw "Incomplete generated stage." }
+              $counts[$stage] = $count
+            }
+            if (!(Test-Path 'src/tModLoader/Terraria/Terraria.csproj') -or !(Test-Path 'src/WorkspaceInfo.targets')) { throw "Missing generated project." }
+            (@{sourceGeneration='passed'; upstreamPin=$env:TML_PIN; stageCsCounts=$counts; gameExecuted=$false; engineCompiled=$false; ownershipVerified=$false; iosJitVerified=$false; iosPlayable=$false} | ConvertTo-Json -Compress)
+          } finally {
+            if ($ruleCreated) { Remove-NetFirewallRule -Name $rule -ErrorAction Stop }
+            Pop-Location
+          }
+
+      - name: Remove private runner worktree and logs
+        if: always()
+        shell: pwsh
+        run: |
+          $p = Join-Path $env:RUNNER_TEMP "tmli-owned-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if ((Split-Path -Leaf $p) -eq "tmli-owned-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" -and (Test-Path -LiteralPath $p)) {
+            Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop
+          }
+          # Never cache or upload generated source, original files, logs,
+          # desktop build products, or public artifacts.
