@@ -285,41 +285,107 @@ jobs:
           }
           Push-Location $src
           try {
-            if ((& $dotnet --version).Trim() -ne '8.0.203' -or (git rev-parse HEAD).Trim() -ne $env:TML_PIN) { throw "Managed build source or SDK pin mismatch." }
-            if ((git -C FNA rev-parse HEAD).Trim() -ne '2d16be6c66ffa9a157ff1bb50ffe215558b40394' -or
-                (git -C FNA/lib/SDL2-CS rev-parse HEAD).Trim() -ne 'e4afbb848586fca530b6538320f799f81a18b941' -or
-                (git -C FNA/lib/FAudio rev-parse HEAD).Trim() -ne '221bfe4383542f5e8ccc7bc97db968c7068f86e3' -or
-                (git -C FNA/lib/Theorafile rev-parse HEAD).Trim() -ne '9cddd3fb0d4ebc0b2b253e8c976ae6b95e8aec5d') {
-              throw "Managed FNA pin mismatch."
+            $stage = 'preflight-sdk'
+            if ((& $dotnet --version).Trim() -ne '8.0.203' -or $LASTEXITCODE -ne 0) { throw "SDK pin mismatch." }
+            $stage = 'preflight-upstream-pin'
+            if ((git rev-parse HEAD).Trim() -ne $env:TML_PIN -or $LASTEXITCODE -ne 0) { throw "Source pin mismatch." }
+            $stage = 'preflight-fna-pin'
+            if ((git -C FNA rev-parse HEAD).Trim() -ne '2d16be6c66ffa9a157ff1bb50ffe215558b40394' -or $LASTEXITCODE -ne 0) { throw "FNA pin mismatch." }
+            $stage = 'preflight-sdl2-cs-pin'
+            if ((git -C FNA/lib/SDL2-CS rev-parse HEAD).Trim() -ne 'e4afbb848586fca530b6538320f799f81a18b941' -or $LASTEXITCODE -ne 0) { throw "SDL2-CS pin mismatch." }
+            $stage = 'preflight-faudio-pin'
+            if ((git -C FNA/lib/FAudio rev-parse HEAD).Trim() -ne '221bfe4383542f5e8ccc7bc97db968c7068f86e3' -or $LASTEXITCODE -ne 0) { throw "FAudio pin mismatch." }
+            $stage = 'preflight-theorafile-pin'
+            if ((git -C FNA/lib/Theorafile rev-parse HEAD).Trim() -ne '9cddd3fb0d4ebc0b2b253e8c976ae6b95e8aec5d' -or $LASTEXITCODE -ne 0) { throw "Theorafile pin mismatch." }
+            $stage = 'preflight-owned-directory'
+            if (!(Test-Path -LiteralPath $owned -PathType Container)) { throw "Private original path missing." }
+            $stage = 'preflight-output-directory'
+            if (!(Test-Path -LiteralPath $out -PathType Container)) { throw "Private output path missing." }
+            $stage = 'preflight-logs-directory'
+            if (!(Test-Path -LiteralPath $logs -PathType Container)) { throw "Private log path missing." }
+
+            # The pinned official Setup CLI calls TargetsFilesUpdater.Listen
+            # during AddCoreServices. WorkspaceInfo's path-change notification
+            # and the subsequent regen CLI invocation copy the tracked
+            # release_extras/tMLMod.targets text into the private output.
+            # Exactly that official setup-generated text is expected.
+            # Reject every other preexisting file, directory, or link.
+            $stage = 'preflight-setup-output-entries'
+            $entries = @(Get-ChildItem -LiteralPath $out -Force)
+            if ($entries.Count -ne 1 -or $entries[0].Name -cne 'tMLMod.targets' -or $entries[0].PSIsContainer -or ($entries[0].Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+              throw "Unexpected pre-build output entry."
             }
-            foreach ($root in @($owned,$out,$logs)) {
-              if (!(Test-Path -LiteralPath $root -PathType Container)) { throw "Private build path missing." }
+            $stage = 'preflight-setup-output-canonical-text'
+            $canonicalTargets = 'patches/tModLoader/Terraria/release_extras/tMLMod.targets'
+            if (!(Test-Path -LiteralPath $canonicalTargets -PathType Leaf)) { throw "Official targets source missing." }
+            & git diff --quiet HEAD -- $canonicalTargets
+            if ($LASTEXITCODE -ne 0) { throw "Official targets tracked source changed." }
+            $officialTargets = Get-Item -LiteralPath $canonicalTargets
+            if ($entries[0].Length -gt 1048576 -or $officialTargets.Length -gt 1048576 -or
+                [IO.File]::ReadAllText($entries[0].FullName) -cne [IO.File]::ReadAllText($officialTargets.FullName)) {
+              throw "Official setup output text mismatch."
             }
-            if (@(Get-ChildItem -LiteralPath $out -Force).Count -ne 0) { throw "Private output must be fresh." }
-            foreach ($project in $projects) {
-              if (!(Test-Path -LiteralPath $project -PathType Leaf)) { throw "Required generated or public project missing." }
+            Write-Host 'Pinned official setup-generated targets file PASS; no prior build products.'
+            for ($i=0; $i -lt $projects.Count; $i++) {
+              $stage = "preflight-project-"+($i+1)
+              if (!(Test-Path -LiteralPath $projects[$i] -PathType Leaf)) { throw "Required generated or public project missing." }
             }
-            # Keep official generated workspace bound to the exact pinned
-            # source and fresh local paths. Do not let configuration redirect
-            # output into the checked-in project, original game, or shared area.
-            $raw = [IO.File]::ReadAllText((Join-Path $src 'src/WorkspaceInfo.targets'))
-            if ($raw.Length -gt 65536 -or $raw -match '<!DOCTYPE|<!ENTITY|<!\[CDATA\[') { throw "Unexpected workspace XML." }
+
+            # Keep official generated workspace bound to the pinned source
+            # and exact canonical private paths. No extra MSBuild elements,
+            # expressions, file redirections, or executable configuration.
+            $stage = 'preflight-workspace-read'
+            $workspacePath = Join-Path $src 'src/WorkspaceInfo.targets'
+            if (!(Test-Path -LiteralPath $workspacePath -PathType Leaf)) { throw "Generated workspace missing." }
+            $workspaceFile = Get-Item -LiteralPath $workspacePath
+            if ($workspaceFile.Length -gt 65536 -or ($workspaceFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Unexpected workspace file." }
+            $raw = [IO.File]::ReadAllText($workspaceFile.FullName)
+            $stage = 'preflight-workspace-xml'
+            if ($raw -match '<!DOCTYPE|<!ENTITY|<!\[CDATA\[') { throw "Unexpected workspace XML declaration." }
             [xml]$workspace = $raw
+            foreach ($node in $workspace.ChildNodes) {
+              if ($node.NodeType -notin @('XmlDeclaration','Element','Whitespace','SignificantWhitespace')) { throw "Unexpected document node." }
+            }
             $ns = 'http://schemas.microsoft.com/developer/msbuild/2003'
             $projectNode = $workspace.DocumentElement
-            if ($projectNode.LocalName -ne 'Project' -or $projectNode.NamespaceURI -ne $ns -or $projectNode.ToolsVersion -ne '14.0' -or $projectNode.Attributes.Count -ne 2) { throw "Unexpected generated workspace project." }
+            $stage = 'preflight-workspace-root'
+            if ($null -eq $projectNode -or $projectNode.LocalName -cne 'Project' -or $projectNode.NamespaceURI -cne $ns -or
+                $projectNode.GetAttribute('ToolsVersion') -cne '14.0' -or $projectNode.GetAttribute('xmlns') -cne $ns -or $projectNode.Attributes.Count -ne 2) {
+              throw "Unexpected generated workspace project."
+            }
+            foreach ($node in $projectNode.ChildNodes) {
+              if ($node.NodeType -notin @('Element','Comment','Whitespace','SignificantWhitespace')) { throw "Unexpected workspace project node." }
+            }
+            $stage = 'preflight-workspace-property-group'
             $groups = @($projectNode.ChildNodes | Where-Object NodeType -eq 'Element')
-            if ($groups.Count -ne 1 -or $groups[0].LocalName -ne 'PropertyGroup' -or $groups[0].NamespaceURI -ne $ns -or $groups[0].Attributes.Count -ne 0) { throw "Unexpected generated workspace group." }
+            if ($groups.Count -ne 1 -or $groups[0].LocalName -cne 'PropertyGroup' -or $groups[0].NamespaceURI -cne $ns -or $groups[0].Attributes.Count -ne 0) { throw "Unexpected generated workspace group." }
+            foreach ($node in $groups[0].ChildNodes) {
+              if ($node.NodeType -notin @('Element','Whitespace','SignificantWhitespace')) { throw "Unexpected workspace group node." }
+            }
+            $stage = 'preflight-workspace-property-shape'
             $leaves = @($groups[0].ChildNodes | Where-Object NodeType -eq 'Element')
             if ($leaves.Count -ne 4) { throw "Unexpected generated workspace fields." }
-            $v = @{}
+            $values = @{}
             foreach ($leaf in $leaves) {
-              if ($leaf.NamespaceURI -ne $ns -or $leaf.Attributes.Count -ne 0 -or $leaf.LocalName -notin @('BranchName','CommitSHA','TerrariaSteamPath','tModLoaderSteamPath') -or $v.ContainsKey($leaf.LocalName) -or @($leaf.ChildNodes | Where-Object NodeType -eq 'Element').Count -ne 0 -or $leaf.InnerText -match '[;@$%*?"<>|]') {
+              $value = $leaf.InnerText
+              if ($leaf.NamespaceURI -cne $ns -or $leaf.Attributes.Count -ne 0 -or $leaf.LocalName -cnotin @('BranchName','CommitSHA','TerrariaSteamPath','tModLoaderSteamPath') -or $values.ContainsKey($leaf.LocalName) -or
+                  @($leaf.ChildNodes | Where-Object NodeType -ne 'Text').Count -ne 0 -or [string]::IsNullOrWhiteSpace($value) -or $value.Trim() -cne $value -or $value -match '[;@$%*?"<>|\x00-\x1F]') {
                 throw "Unexpected generated workspace property."
               }
-              $v[$leaf.LocalName]=$leaf.InnerText
+              $values[$leaf.LocalName]=$value
             }
-            if ($v.CommitSHA -ne $env:TML_PIN -or [IO.Path]::GetFullPath($v.TerrariaSteamPath) -ine [IO.Path]::GetFullPath($owned) -or [IO.Path]::GetFullPath($v.tModLoaderSteamPath) -ine [IO.Path]::GetFullPath($out)) { throw "Generated workspace paths differ from private paths." }
+            $stage = 'preflight-workspace-branch'
+            $branch = (git rev-parse --abbrev-ref HEAD).Trim()
+            if ($LASTEXITCODE -ne 0 -or $values.BranchName -cne $branch -or $branch -notmatch '^[\w./-]{1,256}$') { throw "Generated branch mismatch." }
+            $stage = 'preflight-workspace-commit'
+            if ($values.CommitSHA -cne $env:TML_PIN) { throw "Generated commit mismatch." }
+            $stage = 'preflight-workspace-owned-path'
+            if (![IO.Path]::IsPathFullyQualified($values.TerrariaSteamPath) -or
+                [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($values.TerrariaSteamPath)) -ine [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($owned))) { throw "Generated owned path mismatch." }
+            $stage = 'preflight-workspace-output-path'
+            if (![IO.Path]::IsPathFullyQualified($values.tModLoaderSteamPath) -or
+                [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($values.tModLoaderSteamPath)) -ine [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($out))) { throw "Generated output path mismatch." }
+            Write-Host 'Pinned managed build preflight PASS.'
             # Restore package metadata and dependencies ONLY from the public,
             # upstream-approved NuGet/MonoMod feeds, with no input URLs or
             # credentials in this step. No game retrieval/setup invocation.
