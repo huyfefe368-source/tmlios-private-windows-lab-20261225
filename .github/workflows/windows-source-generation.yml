@@ -1,6 +1,6 @@
 # Public source-only workflow; owner-authorized private inputs are transient.
 # Never commit game binaries, publish generated source, or use this on PRs.
-name: Windows source-generation diagnostics (private transient input)
+name: Windows managed desktop reference compile (private transient input)
 "on":
   workflow_dispatch:
     inputs:
@@ -53,12 +53,62 @@ jobs:
             if ((Test-Path ExampleMod) -or (Test-Path setup/SecretAssets)) { throw "Excluded source paths present." }
             $excludedMedia = @(git ls-files -t | Where-Object { $_ -notmatch '^S ' -and $_ -match '\.(ogg|mp3|wav|flac|m4a|aac|opus|mid|midi|xwb|xsb|xgs|xnb|enc)$' })
             if ($excludedMedia.Count -ne 0) { throw "Excluded media path present." }
-            # Only setup's required code submodules. No full FNA/native tree
-            # needed for this first source-generation witness.
+            # Setup's required code submodules first. Managed FNA follows,
+            # with explicit sparse source paths, never recursive native/test trees.
             Checked git @('submodule','update','--init','--depth=1','--filter=blob:none','setup/PatchReviewer')
             Checked git @('-C','setup/PatchReviewer','submodule','update','--init','--depth=1','--filter=blob:none','DiffPatch')
             if ((git -C setup/PatchReviewer rev-parse HEAD).Trim() -ne '3d157d584480dbc55a867ca2086bf4be6a8283e4') { throw "Wrong PatchReviewer gitlink." }
             if ((git -C setup/PatchReviewer/DiffPatch rev-parse HEAD).Trim() -ne '7c216d3544f02b648e0eb62a2c8cc9425199e78b') { throw "Wrong DiffPatch gitlink." }
+            # The managed FNA project needs only its C# source, licensed
+            # stock graphics shader FXB resources, and three C# bindings.
+            # Do not recursively initialize FNA native/test/media submodules.
+            function SparsePinned([string]$url,[string]$commit,[string]$destination,[string[]]$allow) {
+              if (!(Test-Path -LiteralPath $destination)) {
+                New-Item -ItemType Directory -Path $destination -Force | Out-Null
+              }
+              if (@(Get-ChildItem -LiteralPath $destination -Force).Count -ne 0) { throw "Fresh sparse destination required." }
+              Push-Location $destination
+              try {
+                Checked git @('init','-q')
+                Checked git @('remote','add','origin',$url)
+                Checked git @('config','remote.origin.promisor','true')
+                Checked git @('config','remote.origin.partialclonefilter','blob:none')
+                Checked git @('-c','protocol.version=2','fetch','--depth=1','--filter=blob:none','origin',$commit)
+                Checked git (@('sparse-checkout','set','--no-cone') + $allow)
+                Checked git @('checkout','--detach',$commit)
+                if ((git rev-parse HEAD).Trim() -ne $commit) { throw "Sparse source pin mismatch." }
+                $materialized = @(git ls-files -t | Where-Object { $_ -notmatch '^S ' })
+                if ($LASTEXITCODE -ne 0) { throw "Sparse index audit failed." }
+                foreach ($entry in $materialized) {
+                  $name = $entry.Substring(2)
+                  $allowedPath = $false
+                  foreach ($pattern in $allow) {
+                    $literal = $pattern.TrimStart('/')
+                    if ($pattern.EndsWith('/')) {
+                      if ($name.StartsWith($literal,[StringComparison]::Ordinal)) { $allowedPath = $true }
+                    } elseif ($name -ceq $literal) { $allowedPath = $true }
+                  }
+                  if (!$allowedPath -or $name -match '\.(ogg|mp3|wav|flac|m4a|aac|opus|mid|midi|xwb|xsb|xgs|xnb|enc)$') { throw "Unexpected sparse path." }
+                }
+              } finally { Pop-Location }
+            }
+            $fna = Join-Path $src FNA
+            $fnaPin = '2d16be6c66ffa9a157ff1bb50ffe215558b40394'
+            if ((git -C $src ls-tree HEAD -- FNA) -notmatch ('^160000 commit '+$fnaPin+'\s')) { throw "Unexpected FNA gitlink." }
+            SparsePinned 'https://github.com/tModLoader/FNA.git' $fnaPin $fna @('/.editorconfig','/.gitignore','/.gitmodules','/README','/licenses/','/Directory.Build.props','/FNA.Core.csproj','/src/','/lib/SDL2-CS','/lib/FAudio','/lib/Theorafile')
+            $bindings = @(
+              @{path='lib/SDL2-CS'; url='https://github.com/flibitijibibo/SDL2-CS.git'; pin='e4afbb848586fca530b6538320f799f81a18b941'; allow=@('/.gitignore','/LICENSE','/README','/src/SDL2.cs'); required='src/SDL2.cs'},
+              @{path='lib/FAudio'; url='https://github.com/FNA-XNA/FAudio.git'; pin='221bfe4383542f5e8ccc7bc97db968c7068f86e3'; allow=@('/.gitignore','/LICENSE','/README','/csharp/FAudio.cs'); required='csharp/FAudio.cs'},
+              @{path='lib/Theorafile'; url='https://github.com/FNA-XNA/Theorafile.git'; pin='9cddd3fb0d4ebc0b2b253e8c976ae6b95e8aec5d'; allow=@('/.gitignore','/README','/csharp/Theorafile.cs'); required='csharp/Theorafile.cs'}
+            )
+            foreach ($binding in $bindings) {
+              if ((git -C $fna ls-tree HEAD -- $binding.path) -notmatch ('^160000 commit '+$binding.pin+'\s')) { throw "Unexpected FNA binding gitlink." }
+              $bindingPath = Join-Path $fna $binding.path
+              SparsePinned $binding.url $binding.pin $bindingPath $binding.allow
+              if (!(Test-Path -LiteralPath (Join-Path $bindingPath $binding.required) -PathType Leaf)) { throw "Missing managed binding source." }
+            }
+            if ((Test-Path 'FNA/lib/FAudio/utils/wavcommon') -or ((Test-Path 'FNA/lib/FNA3D') -and @(Get-ChildItem -LiteralPath 'FNA/lib/FNA3D' -Force).Count -ne 0)) { throw "Excluded FNA test/native paths present." }
+            if (!(Test-Path 'FNA/FNA.Core.csproj') -or !(Test-Path 'FNA/Directory.Build.props')) { throw "FNA managed project incomplete." }
             if (Test-Path global.json) { throw "Review existing global.json first." }
             '{"sdk":{"version":"8.0.203","rollForward":"disable"}}' | Set-Content -LiteralPath global.json -Encoding utf8
             if ((dotnet --version).Trim() -ne '8.0.203') { throw "Wrong SDK." }
@@ -183,6 +233,158 @@ jobs:
             }
             if (!(Test-Path 'src/tModLoader/Terraria/Terraria.csproj') -or !(Test-Path 'src/WorkspaceInfo.targets')) { throw "Missing generated project." }
             (@{sourceGeneration='passed'; upstreamPin=$env:TML_PIN; stageCsCounts=$counts; gameExecuted=$false; engineCompiled=$false; ownershipVerified=$false; iosJitVerified=$false; iosPlayable=$false} | ConvertTo-Json -Compress)
+          } finally {
+            if ($ruleCreated) { Remove-NetFirewallRule -Name $rule -ErrorAction Stop }
+            Pop-Location
+          }
+
+      - name: Restore approved dependencies and compile managed desktop engine
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $p = Join-Path $env:RUNNER_TEMP "tmli-owned-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $src = Join-Path $p upstream
+          $owned = Join-Path $p owned
+          $out = Join-Path $p private-output
+          $logs = Join-Path $p private-logs
+          $dotnet = (Get-Command dotnet -CommandType Application).Source
+          $rule = "tmli-owned-compile-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $ruleCreated = $false
+          $stage = 'preflight'
+          $engineBuildStarted = $false
+          $assemblyCandidates = @(
+            @{label='privateOutput'; path=(Join-Path $out 'tModLoader.dll')},
+            @{label='intermediateBin'; path=(Join-Path $src 'src/tModLoader/Terraria/bin/Release/net8.0/tModLoader.dll')},
+            @{label='intermediateObj'; path=(Join-Path $src 'src/tModLoader/Terraria/obj/Release/net8.0/tModLoader.dll')}
+          )
+          $projects = @(
+            'tModCodeAssist/tModCodeAssist/tModCodeAssist.csproj',
+            'tModCodeAssist/tModCodeAssist.CodeFixes/tModCodeAssist.CodeFixes.csproj',
+            'src/tModLoader/Terraria/Terraria.csproj'
+          )
+          function PrivateDotnet([string]$stage,[string[]]$arguments) {
+            $log = Join-Path $logs "$stage.log"
+            try {
+              & $dotnet @arguments *> $log
+              $code = $LASTEXITCODE
+            } catch { $code = 1 }
+            if ($code -ne 0) {
+              # Print only conventional diagnostic identifiers, never
+              # private exception text, source excerpts, paths, or log files.
+              $ids = @()
+              if (Test-Path -LiteralPath $log -PathType Leaf) {
+                $ids = @(Get-Content -LiteralPath $log | ForEach-Object {
+                  [regex]::Matches($_,'\b(?:CS|MSB|NU|NETSDK)\d{4}\b') | ForEach-Object { $_.Value }
+                } | Sort-Object -Unique | Select-Object -First 20)
+              }
+              Write-Host ("Private managed stage " + $stage + " failed. Diagnostic IDs: " + ($ids -join ','))
+              throw "Managed compile stage failed (private details suppressed)."
+            }
+            Write-Host ("Private managed stage " + $stage + " PASS.")
+          }
+          Push-Location $src
+          try {
+            if ((& $dotnet --version).Trim() -ne '8.0.203' -or (git rev-parse HEAD).Trim() -ne $env:TML_PIN) { throw "Managed build source or SDK pin mismatch." }
+            if ((git -C FNA rev-parse HEAD).Trim() -ne '2d16be6c66ffa9a157ff1bb50ffe215558b40394' -or
+                (git -C FNA/lib/SDL2-CS rev-parse HEAD).Trim() -ne 'e4afbb848586fca530b6538320f799f81a18b941' -or
+                (git -C FNA/lib/FAudio rev-parse HEAD).Trim() -ne '221bfe4383542f5e8ccc7bc97db968c7068f86e3' -or
+                (git -C FNA/lib/Theorafile rev-parse HEAD).Trim() -ne '9cddd3fb0d4ebc0b2b253e8c976ae6b95e8aec5d') {
+              throw "Managed FNA pin mismatch."
+            }
+            foreach ($root in @($owned,$out,$logs)) {
+              if (!(Test-Path -LiteralPath $root -PathType Container)) { throw "Private build path missing." }
+            }
+            if (@(Get-ChildItem -LiteralPath $out -Force).Count -ne 0) { throw "Private output must be fresh." }
+            foreach ($project in $projects) {
+              if (!(Test-Path -LiteralPath $project -PathType Leaf)) { throw "Required generated or public project missing." }
+            }
+            # Keep official generated workspace bound to the exact pinned
+            # source and fresh local paths. Do not let configuration redirect
+            # output into the checked-in project, original game, or shared area.
+            $raw = [IO.File]::ReadAllText((Join-Path $src 'src/WorkspaceInfo.targets'))
+            if ($raw.Length -gt 65536 -or $raw -match '<!DOCTYPE|<!ENTITY|<!\[CDATA\[') { throw "Unexpected workspace XML." }
+            [xml]$workspace = $raw
+            $ns = 'http://schemas.microsoft.com/developer/msbuild/2003'
+            $projectNode = $workspace.DocumentElement
+            if ($projectNode.LocalName -ne 'Project' -or $projectNode.NamespaceURI -ne $ns -or $projectNode.ToolsVersion -ne '14.0' -or $projectNode.Attributes.Count -ne 2) { throw "Unexpected generated workspace project." }
+            $groups = @($projectNode.ChildNodes | Where-Object NodeType -eq 'Element')
+            if ($groups.Count -ne 1 -or $groups[0].LocalName -ne 'PropertyGroup' -or $groups[0].NamespaceURI -ne $ns -or $groups[0].Attributes.Count -ne 0) { throw "Unexpected generated workspace group." }
+            $leaves = @($groups[0].ChildNodes | Where-Object NodeType -eq 'Element')
+            if ($leaves.Count -ne 4) { throw "Unexpected generated workspace fields." }
+            $v = @{}
+            foreach ($leaf in $leaves) {
+              if ($leaf.NamespaceURI -ne $ns -or $leaf.Attributes.Count -ne 0 -or $leaf.LocalName -notin @('BranchName','CommitSHA','TerrariaSteamPath','tModLoaderSteamPath') -or $v.ContainsKey($leaf.LocalName) -or @($leaf.ChildNodes | Where-Object NodeType -eq 'Element').Count -ne 0 -or $leaf.InnerText -match '[;@$%*?"<>|]') {
+                throw "Unexpected generated workspace property."
+              }
+              $v[$leaf.LocalName]=$leaf.InnerText
+            }
+            if ($v.CommitSHA -ne $env:TML_PIN -or [IO.Path]::GetFullPath($v.TerrariaSteamPath) -ine [IO.Path]::GetFullPath($owned) -or [IO.Path]::GetFullPath($v.tModLoaderSteamPath) -ine [IO.Path]::GetFullPath($out)) { throw "Generated workspace paths differ from private paths." }
+            # Restore package metadata and dependencies ONLY from the public,
+            # upstream-approved NuGet/MonoMod feeds, with no input URLs or
+            # credentials in this step. No game retrieval/setup invocation.
+            for ($i=0; $i -lt $projects.Count; $i++) {
+              $stage = "restore-"+($i+1)
+              PrivateDotnet $stage @('restore',$projects[$i],'--source','https://api.nuget.org/v3/index.json','--source','https://pkgs.dev.azure.com/MonoMod/MonoMod/_packaging/DevBuilds/nuget/v3/index.json','--disable-build-servers')
+            }
+            # Once restored, prevent the actual dotnet executable's outbound
+            # access during the offline no-restore compiler sequence.
+            $stage = 'compiler-egress-verification'
+            $profiles = @(Get-NetFirewallProfile)
+            if ($profiles.Count -lt 3 -or @($profiles | Where-Object Enabled -ne 'True').Count -ne 0) { throw "Enabled firewall profiles required." }
+            New-NetFirewallRule -Name $rule -DisplayName $rule -Direction Outbound -Action Block -Program $dotnet -Profile Any -Enabled True | Out-Null
+            $ruleCreated = $true
+            $active = Get-NetFirewallRule -PolicyStore ActiveStore -Name $rule
+            if ($active.Enabled -ne 'True' -or $active.Direction -ne 'Outbound' -or $active.Action -ne 'Block' -or (Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $active).Program -ine $dotnet) { throw "Active compiler egress block not verified." }
+            # Pinned official workflow's three Release build commands, in
+            # the same order. Disable compiler/MSBuild server persistence.
+            for ($i=0; $i -lt $projects.Count; $i++) {
+              $stage = "build-"+($i+1)
+              if ($i -eq 2) {
+                foreach ($candidate in $assemblyCandidates) {
+                  if (Test-Path -LiteralPath $candidate.path) { throw "Stale engine output not accepted." }
+                }
+                $engineBuildStarted = $true
+              }
+              PrivateDotnet $stage @('build',$projects[$i],'-c','Release','--no-restore','--disable-build-servers')
+            }
+            $stage = 'output-validation'
+            foreach ($leaf in @('tModLoader.dll','tModLoader.deps.json','tModLoader.runtimeconfig.json')) {
+              if (!(Test-Path -LiteralPath (Join-Path $out $leaf) -PathType Leaf)) { throw "Managed build output missing." }
+            }
+            $assemblyPath = Join-Path $out 'tModLoader.dll'
+            $runtime = Get-Content -LiteralPath (Join-Path $out 'tModLoader.runtimeconfig.json') -Raw | ConvertFrom-Json
+            $deps = Get-Content -LiteralPath (Join-Path $out 'tModLoader.deps.json') -Raw | ConvertFrom-Json
+            if ([Reflection.AssemblyName]::GetAssemblyName($assemblyPath).Name -ne 'tModLoader' -or
+                $runtime.runtimeOptions.tfm -ne 'net8.0' -or
+                $deps.runtimeTarget.name -notmatch '^\.NETCoreApp,Version=v8\.0(?:/|$)' -or
+                !(Test-Path -LiteralPath (Join-Path $out 'Libraries/Native') -PathType Container)) {
+              throw "Managed desktop output identity or shape mismatch."
+            }
+            $assemblyBytes = (Get-Item -LiteralPath $assemblyPath).Length
+            if ($assemblyBytes -lt 1048576) { throw "Managed engine output unexpectedly small." }
+            @{engineCompiled=$true; managedAssemblyProduced=$true; fullBuildCompleted=$true; targetFramework='net8.0'; assemblyName='tModLoader'; managedAssemblyBytes=$assemblyBytes; upstreamPin=$env:TML_PIN; officialReleaseVerified=$false; gameExecuted=$false; ownershipVerified=$false; desktopLaunchVerified=$false; iosJitVerified=$false; iosPlayable=$false} | ConvertTo-Json -Compress
+          } catch {
+            # If post-compilation output packaging failed, report only an
+            # observed fresh managed assembly, not a successful full build.
+            $partial = @{engineCompiled=$false; managedAssemblyProduced=$false; fullBuildCompleted=$false; failedStage=$stage; gameExecuted=$false; ownershipVerified=$false; desktopLaunchVerified=$false; iosJitVerified=$false; iosPlayable=$false}
+            if ($engineBuildStarted) {
+              foreach ($candidate in $assemblyCandidates) {
+                try {
+                  if (Test-Path -LiteralPath $candidate.path -PathType Leaf) {
+                    $size = (Get-Item -LiteralPath $candidate.path).Length
+                    if ($size -ge 1048576 -and [Reflection.AssemblyName]::GetAssemblyName($candidate.path).Name -eq 'tModLoader') {
+                      $partial.managedAssemblyProduced=$true
+                      $partial.managedAssemblyBytes=$size
+                      $partial.assemblyLocationClass=$candidate.label
+                      break
+                    }
+                  }
+                } catch { }
+              }
+            }
+            $partial | ConvertTo-Json -Compress
+            throw "Managed desktop reference stage failed (private details suppressed)."
           } finally {
             if ($ruleCreated) { Remove-NetFirewallRule -Name $rule -ErrorAction Stop }
             Pop-Location
